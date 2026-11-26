@@ -17,5 +17,5 @@ _client = redis.Redis.from_url(
 )
 
 
-def get_redis():
+def get_redis() -> redis.Redis:
     return _client
