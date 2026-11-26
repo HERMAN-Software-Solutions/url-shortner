@@ -1,4 +1,5 @@
 import json
+import os
 import logging
 import signal
 import time
@@ -8,13 +9,14 @@ from datetime import datetime
 import redis
 from redis.exceptions import RedisError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from cache import CLICK_QUEUE, REDIS_URL
 from database import SessionLocal
 from models import ClickEvent
 
-BATCH_SIZE = 100
-BLOCK_SECONDS = 5
+BATCH_SIZE = int(os.getenv("WORKER_BATCH_SIZE", "100"))
+BLOCK_SECONDS = int(os.getenv("WORKER_BLOCK_SECONDS", "5"))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("worker")
@@ -22,12 +24,12 @@ log = logging.getLogger("worker")
 running = True
 
 
-def stop(signum, frame):
+def stop(signum: int, frame) -> None:
     global running
     running = False
 
 
-def parse_event(raw):
+def parse_event(raw: str) -> ClickEvent | None:
     """Turn one JSON string from the queue into a ClickEvent, or None if invalid."""
     try:
         data = json.loads(raw)
@@ -41,7 +43,7 @@ def parse_event(raw):
         return None
 
 
-def save_one_by_one(db, raws):
+def save_one_by_one(db: Session, raws: list[str]) -> int:
     """Used when a batch fails because of one bad event (e.g. the link no longer exists)."""
     saved = 0
     for raw in raws:
@@ -55,7 +57,7 @@ def save_one_by_one(db, raws):
     return saved
 
 
-def process_batch(redis_client, db, timeout=BLOCK_SECONDS, batch_size=BATCH_SIZE):
+def process_batch(redis_client: redis.Redis, db: Session, timeout: int = BLOCK_SECONDS, batch_size: int = BATCH_SIZE) -> int:
     """Wait for one event, grab up to batch_size more, save them. Returns how many were saved."""
     first = redis_client.blpop(CLICK_QUEUE, timeout=timeout)  # sleeps while the queue is empty
     if first is None:
@@ -83,7 +85,7 @@ def process_batch(redis_client, db, timeout=BLOCK_SECONDS, batch_size=BATCH_SIZE
         raise
 
 
-def main():
+def main() -> None:
     # No socket_timeout here: BLPOP waits up to 5 seconds, longer than the API client allows
     client = redis.Redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=5)
     signal.signal(signal.SIGTERM, stop)
