@@ -1,68 +1,105 @@
 # URL Shortener with Analytics
 
-A URL shortener built with FastAPI and PostgreSQL. Users register, log in with a JWT, create short links, and list their own links. Opening a short link redirects to the original URL and records a click.
+A backend service that turns long URLs into short links, redirects visitors to the original page, and records every visit so link owners can see statistics.
 
-**Live API:** https://url-shortner-2wif.onrender.com
-**Interactive docs:** https://url-shortner-2wif.onrender.com/docs
+**Built with:** FastAPI, PostgreSQL, SQLAlchemy + Alembic, Redis, Docker Compose, JWT authentication, pytest.
 
-**Progress:** Week 2 (Postgres + core endpoints), Week 3 (authentication and user-owned links) and Week 4 (Docker and deployment) are complete.
+More diagrams and the endpoint table are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Setup
-1. `python -m venv .venv && source .venv/bin/activate`
-2. `pip install -r requirements.txt`
-3. Create two Postgres databases: `shortener` and `shortener_test`.
-4. Create a `.env` file with:
+## What it does
+- Users register and log in (JWT).
+- Logged-in users create short links and list their own links.
+- Anyone who opens a short link is redirected (302) to the original URL.
+- Each visit is recorded, and the owner can see total clicks, clicks per day for the last 7 days, and the top referrers.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Client([Client]) --> API[FastAPI API]
+    API <--> Redis[(Redis: cache + click queue)]
+    API <--> PG[(PostgreSQL)]
+    Redis --> Worker[Worker]
+    Worker --> PG
+```
+
+## Local setup
+1. Create and activate a virtual environment:
+   ```
+   python -m venv .venv
+   source .venv/bin/activate
+   pip install -r requirements.txt
+   ```
+2. Create two Postgres databases: `shortener` and `shortener_test`.
+3. Create a `.env` file (never commit it):
    ```
    DATABASE_URL=postgresql+psycopg://USER:PASSWORD@localhost/shortener
    TEST_DATABASE_URL=postgresql+psycopg://USER:PASSWORD@localhost/shortener_test
    JWT_SECRET=<long random string>
-   POSTGRES_PASSWORD=<password for the local Docker database>
+   POSTGRES_PASSWORD=<password for the Docker database>
    ```
-   Generate a secret with `python -c "import secrets; print(secrets.token_hex(32))"`. Never commit `.env`. `POSTGRES_PASSWORD` is only used by Docker Compose.
-5. `alembic upgrade head` (creates the tables)
-6. `uvicorn main:app --reload`
+   Generate a secret with `python -c "import secrets; print(secrets.token_hex(32))"`.
+4. Create the tables with Alembic migrations:
+   ```
+   alembic upgrade head
+   ```
+5. Start the API: `uvicorn main:app --reload`
+6. Open `http://127.0.0.1:8000/docs`. After logging in, click **Authorize** and paste the token.
 
-Interactive API docs are at `http://127.0.0.1:8000/docs`. After logging in, click **Authorize** and paste the access token to call protected endpoints.
+Without Redis the app still works locally: it falls back to Postgres. To try caching and the click queue, use Docker (below).
 
-## Running with Docker
-Runs the API and a Postgres database together, so no local Python or Postgres install is needed.
+### Environment variables
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `DATABASE_URL` | Yes | none | Postgres connection (`postgresql+psycopg://...`) |
+| `JWT_SECRET` | Yes | none | Key used to sign tokens |
+| `REDIS_URL` | No | `redis://localhost:6379/0` | Redis connection |
+| `ACCESS_TOKEN_MINUTES` | No | `60` | How long a login token is valid |
+| `CACHE_TTL_SECONDS` | No | `3600` | How long a link stays cached in Redis |
+| `WORKER_BATCH_SIZE` | No | `100` | Max click events saved per batch |
+| `WORKER_BLOCK_SECONDS` | No | `5` | How long the worker waits on an empty queue |
+| `TEST_DATABASE_URL` | Tests only | none | Database used by pytest |
+| `POSTGRES_PASSWORD` | Docker only | none | Password for the Docker Postgres |
 
-1. Create `.env` with `POSTGRES_PASSWORD` and `JWT_SECRET` (never commit it).
+## Docker setup
+Runs four services together: Postgres, Redis, the API, and the worker.
+
+1. Create `.env` with `POSTGRES_PASSWORD` and `JWT_SECRET`.
 2. `docker compose up --build`
 3. Open `http://127.0.0.1:8000/docs`
 
-The container runs `alembic upgrade head` on every start, so the tables are created automatically. To run migrations by hand: `docker compose exec api alembic upgrade head`.
+The API container runs `alembic upgrade head` on every start, so the tables are created automatically. The worker uses the same image with the command `python worker.py`.
 
-How configuration works: `python-dotenv` loads `.env` when the file exists (local development). Inside the container there is no `.env` file (it is excluded by `.dockerignore`), so `DATABASE_URL` and `JWT_SECRET` come from real environment variables set by Docker Compose or the hosting provider. Secrets are never committed or baked into the image.
+`python-dotenv` reads `.env` only when the file exists (local development). In containers there is no `.env` file (it is excluded by `.dockerignore`), so values come from real environment variables set by Docker Compose or the hosting provider. Secrets are never committed or baked into the image.
 
-## Endpoints
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| POST | `/auth/register` | No | Create an account (email + password, min 8 characters). Returns 409 if the email is taken. |
-| POST | `/auth/login` | No | Returns a JWT access token (valid for 60 minutes). Returns 401 for wrong credentials. |
-| POST | `/shorten` | JWT | Creates a 7-character base62 short code for the given `original_url`. Returns 201. |
-| GET | `/links` | JWT | Lists only the logged-in user's links. |
-| GET | `/{short_code}` | No | Records a click and redirects (302) to the original URL. Returns 404 if the code is missing or inactive. |
+## Running the tests
+```
+pytest -v
+```
+Tests use the `shortener_test` database and `fakeredis` (a fake in-memory Redis), so no running Redis is needed. They cover registration and login, protected endpoints (401 without a token), redirects, caching, the click queue, the worker, and stats.
 
-Requests to protected endpoints without a valid token return 401.
+## How the click queue and worker work (in plain English)
+Imagine a busy shop. If the cashier had to write every sale in the big accounting book before serving the next customer, the line would grow. Instead, the cashier drops a slip into a tray and serves the next person right away. A second person (the worker) takes slips from the tray every so often and writes them in the book.
 
-## Tests
-`pytest -v`
+Here it works the same way:
+1. When someone opens a short link, the API puts a small message about the click (which link, who referred them, what time) into a Redis list called `queue:clicks`, and immediately sends the redirect. The visitor never waits for the database.
+2. The worker is a separate program that waits on that list. When it is empty, it sleeps and uses almost no resources. When messages arrive, it takes up to 100 at once and saves them to Postgres in one batch, which is much cheaper than 100 separate saves.
+3. If Postgres is unavailable, the worker puts the messages back and retries. Broken messages, or messages for a link that no longer exists, are dropped with a warning so they can't block the line.
+4. If Redis itself is down, the API writes the click directly to Postgres so it is not lost.
 
-Tests run against the `shortener_test` database. They cover registration, login, protected endpoints (401 without a token), the redirect and click recording, the 404 cases, and the rule that `/links` only returns the caller's own links.
+The trade-offs: clicks show up in `/stats` a moment after the visit (usually under a second), and clicks waiting in the queue could be lost if Redis crashes before the worker saves them, because Redis keeps data in memory by default.
+
+## Why 302 (and not 301), and the caching trade-off
+**302 vs 301.** A 301 tells browsers "this move is permanent", so browsers remember the destination and skip our server on later visits. That makes repeat visits faster, but those visits never reach us, so they are not counted, and we couldn't deactivate or change the link for people who already visited. A 302 means "temporary", so the browser asks us every time. Every click is counted and links can be switched off, at the cost of one request to our server per visit.
+
+**Making 302 fast with Redis.** Because every click reaches the server, the lookup must be quick. The API caches each short code in Redis for one hour: the first visit asks Postgres, and later visits are answered from Redis. The cost is that a cached link can keep working for up to an hour after it is deactivated or changed. Fixing this is a known improvement: when a delete/deactivate endpoint is added, it should also delete the Redis key.
 
 ## Deployment
-Deployed on Render as a Docker web service, with a Render Postgres database.
+The first deployment ran on Render (Docker web service plus Render Postgres). Render's free database can expire, so the live URL may be unavailable. The production setup is being moved to a permanent database (Neon or Supabase) with a keep-alive ping.
 
-- **Live URL:** https://url-shortner-2wif.onrender.com
-- **API docs:** https://url-shortner-2wif.onrender.com/docs
-
-Environment variables set on the service: `DATABASE_URL` (Postgres connection string using the `postgresql+psycopg://` prefix) and `JWT_SECRET`. Migrations run automatically when the container starts.
-
-Note: this uses Render's free tier, so the service sleeps after 15 minutes of inactivity (the first request afterwards can take about a minute), and the free database expires after 30 days.
+Previous live URL (may be down): https://url-shortner-2wif.onrender.com
 
 ## Design notes
 - Passwords are hashed with Argon2 and never stored or returned in plain text.
 - Login returns the same error for a wrong email and a wrong password.
-- Redirects use 302 so browsers don't cache them and skip click counting.
-- Not built yet: Redis caching and the `/stats` endpoint.
+- Not built yet: `DELETE /links/{code}` and cache invalidation.
