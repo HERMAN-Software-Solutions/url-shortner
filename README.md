@@ -11,13 +11,14 @@ More diagrams and the endpoint table are in [ARCHITECTURE.md](ARCHITECTURE.md).
 - Logged-in users create short links and list their own links.
 - Anyone who opens a short link is redirected (302) to the original URL.
 - Each visit is recorded, and the owner can see total clicks, clicks per day for the last 7 days, and the top referrers.
+- Abuse is limited with Redis rate limits, and every response carries standard security headers.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     Client([Client]) --> API[FastAPI API]
-    API <--> Redis[(Redis: cache + click queue)]
+    API <--> Redis[(Redis: cache + click queue + rate limits)]
     API <--> PG[(PostgreSQL)]
     Redis --> Worker[Worker]
     Worker --> PG
@@ -46,7 +47,7 @@ flowchart LR
 5. Start the API: `uvicorn main:app --reload`
 6. Open `http://127.0.0.1:8000/docs`. After logging in, click **Authorize** and paste the token.
 
-Without Redis the app still works locally: it falls back to Postgres. To try caching and the click queue, use Docker (below).
+Without Redis the app still works locally: it falls back to Postgres, and rate limiting is switched off. To try caching, the click queue, and rate limits, use Docker (below).
 
 ### Environment variables
 | Variable | Required | Default | Purpose |
@@ -58,6 +59,9 @@ Without Redis the app still works locally: it falls back to Postgres. To try cac
 | `CACHE_TTL_SECONDS` | No | `3600` | How long a link stays cached in Redis |
 | `WORKER_BATCH_SIZE` | No | `100` | Max click events saved per batch |
 | `WORKER_BLOCK_SECONDS` | No | `5` | How long the worker waits on an empty queue |
+| `RATE_LIMIT_AUTH_PER_MINUTE` | No | `5` | Register/login requests per minute per IP |
+| `RATE_LIMIT_SHORTEN_PER_MINUTE` | No | `20` | Links a user can create per minute |
+| `TRUST_PROXY_HEADERS` | No | `false` | Read the client IP from `X-Forwarded-For` (only behind a trusted proxy) |
 | `TEST_DATABASE_URL` | Tests only | none | Database used by pytest |
 | `POSTGRES_PASSWORD` | Docker only | none | Password for the Docker Postgres |
 
@@ -76,7 +80,27 @@ The API container runs `alembic upgrade head` on every start, so the tables are 
 ```
 pytest -v
 ```
-Tests use the `shortener_test` database and `fakeredis` (a fake in-memory Redis), so no running Redis is needed. They cover registration and login, protected endpoints (401 without a token), redirects, caching, the click queue, the worker, and stats.
+Tests use the `shortener_test` database and `fakeredis` (a fake in-memory Redis), so no running Redis is needed. They cover registration and login, protected endpoints (401 without a token), redirects, caching, the click queue, the worker, stats, rate limiting, and security headers.
+
+## Rate limiting and security headers
+**Rate limits** are stored in Redis and counted per minute. Going over a limit returns `429 Too Many Requests` with a `Retry-After` header.
+
+| Endpoint | Limit | Counted per |
+|---|---|---|
+| `POST /auth/register` | 5 per minute | IP address |
+| `POST /auth/login` | 5 per minute | IP address |
+| `POST /shorten` | 20 per minute | logged-in user |
+
+Each limit is a fixed-window counter. The first request in a window creates a Redis key that expires after 60 seconds, and every request adds one to it. Register and login each have their own counter. The `/shorten` limit follows the logged-in user, so one user cannot use up another user's allowance. If Redis is down, requests are allowed through instead of locking everyone out.
+
+Behind a reverse proxy (such as Render), every request appears to come from the proxy's IP address. Set `TRUST_PROXY_HEADERS=true` to read the client IP from the `X-Forwarded-For` header instead, but only behind a proxy you trust, because clients can forge that header.
+
+**Security headers** are added to every response by middleware:
+- `X-Content-Type-Options: nosniff` stops browsers from guessing content types.
+- `X-Frame-Options: DENY` stops the API from being shown inside a frame.
+- `Referrer-Policy: strict-origin-when-cross-origin` limits what is shared in the Referer header.
+- `Strict-Transport-Security` tells browsers to use HTTPS.
+- `Content-Security-Policy` (JSON responses only) blocks loading anything from a JSON response. The `/docs` page is excluded, because the interactive docs need to load scripts.
 
 ## How the click queue and worker work (in plain English)
 Imagine a busy shop. If the cashier had to write every sale in the big accounting book before serving the next customer, the line would grow. Instead, the cashier drops a slip into a tray and serves the next person right away. A second person (the worker) takes slips from the tray every so often and writes them in the book.
@@ -102,4 +126,5 @@ Previous live URL (may be down): https://url-shortner-2wif.onrender.com
 ## Design notes
 - Passwords are hashed with Argon2 and never stored or returned in plain text.
 - Login returns the same error for a wrong email and a wrong password.
+- Rate limits fail open: if Redis is unavailable, requests are not blocked.
 - Not built yet: `DELETE /links/{code}` and cache invalidation.
