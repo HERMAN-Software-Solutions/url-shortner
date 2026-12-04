@@ -18,8 +18,11 @@ from auth import create_access_token, get_current_user, hash_password, verify_pa
 from cache import CLICK_QUEUE, get_redis
 from database import get_db
 from models import ClickEvent, Link, User
+from ratelimit import AUTH_LIMIT, SHORTEN_LIMIT, limit_by_ip, limit_by_user
+from security import add_security_headers
 
 app = FastAPI()
+app.middleware("http")(add_security_headers)
 
 ALPHABET = string.ascii_letters + string.digits
 CODE_LENGTH = 7
@@ -57,7 +60,11 @@ def health() -> dict:
     return {"status": "ok"}
 
 
-@app.post("/auth/register", status_code=201)
+@app.post(
+    "/auth/register",
+    status_code=201,
+    dependencies=[Depends(limit_by_ip("register", AUTH_LIMIT))],
+)
 def register(body: RegisterRequest, db: Session = Depends(get_db)) -> dict:
     """Create a user with a hashed password. Returns 409 if the email is taken."""
     email = body.email.lower()
@@ -75,7 +82,10 @@ def register(body: RegisterRequest, db: Session = Depends(get_db)) -> dict:
     return {"id": str(user.id), "email": user.email, "created_at": user.created_at}
 
 
-@app.post("/auth/login")
+@app.post(
+    "/auth/login",
+    dependencies=[Depends(limit_by_ip("login", AUTH_LIMIT))],
+)
 def login(body: LoginRequest, db: Session = Depends(get_db)) -> dict:
     """Check the credentials and return a JWT. Same error for wrong email or password."""
     user = db.query(User).filter_by(email=body.email.lower()).first()
@@ -84,7 +94,11 @@ def login(body: LoginRequest, db: Session = Depends(get_db)) -> dict:
     return {"access_token": create_access_token(user.id), "token_type": "bearer"}
 
 
-@app.post("/shorten", status_code=201)
+@app.post(
+    "/shorten",
+    status_code=201,
+    dependencies=[Depends(limit_by_user("shorten", SHORTEN_LIMIT))],
+)
 def shorten(
     body: ShortenRequest,
     user: User = Depends(get_current_user),
