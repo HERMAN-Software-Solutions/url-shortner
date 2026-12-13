@@ -2,7 +2,10 @@
 
 A backend service that turns long URLs into short links, redirects visitors to the original page, and records every visit so link owners can see statistics.
 
-**Built with:** FastAPI, PostgreSQL, SQLAlchemy + Alembic, Redis, Docker Compose, JWT authentication, pytest.
+**Live app:** https://url-shortner-2wif.onrender.com · **API docs:** https://url-shortner-2wif.onrender.com/docs
+
+**Documentation:** [ARCHITECTURE.md](ARCHITECTURE.md) · [SYSTEM_DESIGN.md](SYSTEM_DESIGN.md) (scaling to 1M redirects/day) · [RETROSPECTIVE.md](RETROSPECTIVE.md)
+
 
 More diagrams and the endpoint table are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -119,9 +122,15 @@ The trade-offs: clicks show up in `/stats` a moment after the visit (usually und
 **Making 302 fast with Redis.** Because every click reaches the server, the lookup must be quick. The API caches each short code in Redis for one hour: the first visit asks Postgres, and later visits are answered from Redis. The cost is that a cached link can keep working for up to an hour after it is deactivated or changed. Fixing this is a known improvement: when a delete/deactivate endpoint is added, it should also delete the Redis key.
 
 ## Deployment
-The first deployment ran on Render (Docker web service plus Render Postgres). Render's free database can expire, so the live URL may be unavailable. The production setup is being moved to a permanent database (Neon or Supabase) with a keep-alive ping.
+The app is deployed on Render as a Docker web service, with a permanent PostgreSQL database on Supabase. Migrations run automatically on every start.
 
-Previous live URL (may be down): https://url-shortner-2wif.onrender.com
+**Live app:** https://url-shortner-2wif.onrender.com
+**API docs:** https://url-shortner-2wif.onrender.com/docs
+
+The live demo runs the API and Postgres only. Redis and the worker are not deployed there, so on the live app redirects read from Postgres, clicks are written straight to Postgres (the built-in fallback), and rate limiting is off. The complete system (API, worker, Redis, Postgres) runs with `docker compose up --build`. See [SYSTEM_DESIGN.md](SYSTEM_DESIGN.md) for how it would be deployed at larger scale.
+
+Render's free tier puts the service to sleep after 15 minutes without traffic, so the first request can take about a minute.
+
 
 ## Design notes
 - Passwords are hashed with Argon2 and never stored or returned in plain text.
